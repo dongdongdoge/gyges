@@ -705,7 +705,7 @@ async def drive_nodes_async(
     write_shuffle_mapping(
         config.output_dir / "shuffle_mapping.jsonl",
         config=config,
-        messages=messages,
+        output_messages=output_messages,
         column_for_row=column_for_row,
     )
     write_output_from_bytes(
@@ -715,6 +715,7 @@ async def drive_nodes_async(
         config.output_dir / "reconstruction-check.json",
         config=config,
         messages=messages,
+        output_messages=output_messages,
         row_for_column=row_for_column,
         column_for_row=column_for_row,
         core_results=[

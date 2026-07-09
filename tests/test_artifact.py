@@ -94,6 +94,8 @@ class GygesArtifactTest(unittest.TestCase):
         self.assertTrue(result["party_projection_valid"])
         self.assertTrue(result["shuffle_valid"])
         self.assertTrue(result["trace_valid"])
+        self.assertTrue(result["duplicate_terms_match"])
+        self.assertTrue(result["computed_reconstruction_matches_expected"])
         for name in [
             "scenario.json",
             "transcript.jsonl",
@@ -113,6 +115,9 @@ class GygesArtifactTest(unittest.TestCase):
         self.assertEqual(trace["row"], 11)
         self.assertFalse(trace["trace_aborted"])
         check = json.loads((out / "reconstruction-check.json").read_text(encoding="utf-8"))
+        self.assertEqual(check["reconstruction_source"], "computed-output-terms")
+        self.assertTrue(check["matches_direct_permutation"])
+        self.assertTrue(check["computed_reconstruction_matches_expected"])
         self.assertTrue(check["multiset_equal"])
         self.assertTrue(check["order_changed"])
         self.assertGreater(check["moved_messages"], 0)
@@ -167,6 +172,9 @@ class GygesArtifactTest(unittest.TestCase):
             json.loads(line)
             for line in (out / "reconstructed_output.jsonl").read_text(encoding="utf-8").splitlines()
         ]
+        check = json.loads((out / "reconstruction-check.json").read_text(encoding="utf-8"))
+        self.assertEqual(check["reconstruction_source"], "computed-output-terms")
+        self.assertTrue(check["matches_direct_permutation"])
         input_text = [row["message_text"] for row in input_rows]
         output_text = [row["message_text"] for row in output_rows]
         self.assertEqual(input_text, expected)
@@ -215,6 +223,9 @@ class GygesArtifactTest(unittest.TestCase):
         self.assertTrue(result["network_reconstruction_matches_expected"])
         self.assertTrue(result["input_output_multiset_equal"])
         self.assertTrue(result["order_changed"])
+        check = json.loads((out / "reconstruction-check.json").read_text(encoding="utf-8"))
+        self.assertEqual(check["reconstruction_source"], "computed-output-terms")
+        self.assertTrue(check["matches_direct_permutation"])
         for name in [
             "network-transcript.jsonl",
             "network-communication.csv",

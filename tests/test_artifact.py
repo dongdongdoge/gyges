@@ -117,8 +117,8 @@ class GygesArtifactTest(unittest.TestCase):
         self.assertTrue(check["order_changed"])
         self.assertGreater(check["moved_messages"], 0)
 
-    def test_plaintext_messages_are_shuffled_readably(self) -> None:
-        out = ROOT / "artifacts" / "flows" / "unit-plaintext-flow"
+    def test_plaintext_messages_are_shuffled_readably_over_tcp_cluster(self) -> None:
+        out = ROOT / "artifacts" / "network" / "unit-plaintext-network"
         fixture = ROOT / "tests" / "fixtures" / "plaintext-messages.txt"
         expected = fixture.read_text(encoding="utf-8").splitlines()
         env = os.environ.copy()
@@ -128,9 +128,9 @@ class GygesArtifactTest(unittest.TestCase):
                 sys.executable,
                 "-m",
                 "gyges.cli",
-                "flow",
+                "cluster",
                 "--name",
-                "unit-plaintext-flow",
+                "unit-plaintext-network",
                 "--clients",
                 str(len(expected)),
                 "--message-bytes",
@@ -156,6 +156,7 @@ class GygesArtifactTest(unittest.TestCase):
         )
         result = json.loads(completed.stdout)
         self.assertTrue(result["input_output_multiset_equal"])
+        self.assertTrue(result["network_reconstruction_matches_expected"])
         self.assertTrue(result["order_changed"])
 
         input_rows = [

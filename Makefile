@@ -39,6 +39,7 @@ test: $(CORE)
 	PYTHONPATH=src python3 -m gyges.cli gpu-probe --output artifacts/gpu/test-probe.json
 	PYTHONPATH=src python3 -m gyges.cli malicious --name test-malicious --clients 8 --message-bytes 16
 	python3 experiments/validate_results.py --skip-csv
+	PYTHONPATH=src python3 -m unittest tests/test_artifact.py
 
 clean:
 	rm -rf $(BUILD_DIR)

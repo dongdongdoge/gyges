@@ -1,0 +1,11 @@
+{
+  "name": "gpu-smoke",
+  "runs": [
+    {
+      "name": "gpu-piranha-1e5-8b",
+      "clients": 100000,
+      "message_bytes": 8,
+      "iterations": 3
+    }
+  ]
+}

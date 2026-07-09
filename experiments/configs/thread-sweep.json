@@ -1,0 +1,11 @@
+{
+  "name": "thread-sweep",
+  "notes": "Sweep local CPU workers for the single-party online shuffle path. The default alpha is ceil(sqrt(N)).",
+  "runs": [
+    {"n": 100000, "message_bytes": 8, "threads": 1, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true},
+    {"n": 100000, "message_bytes": 8, "threads": 4, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true},
+    {"n": 100000, "message_bytes": 8, "threads": 8, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true},
+    {"n": 100000, "message_bytes": 8, "threads": 12, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true},
+    {"n": 100000, "message_bytes": 8, "threads": 16, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true}
+  ]
+}

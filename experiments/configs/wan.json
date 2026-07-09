@@ -1,0 +1,9 @@
+{
+  "name": "wan",
+  "notes": "Application-scale message sizes for deployments where client upload and reconstruction dominate transport cost. The default alpha is ceil(sqrt(N)).",
+  "runs": [
+    {"n": 100000, "message_bytes": 32, "threads": 4, "trace_row": 101, "reports": 5, "threshold": 3},
+    {"n": 100000, "message_bytes": 160, "threads": 4, "trace_row": 103, "reports": 5, "threshold": 3},
+    {"n": 100000, "message_bytes": 1024, "threads": 4, "trace_row": 107, "reports": 5, "threshold": 3}
+  ]
+}

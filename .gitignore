@@ -1,0 +1,28 @@
+# Build products
+build/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Generated artifact outputs
+artifacts/results/*.csv
+artifacts/tables/*.md
+artifacts/figures/*.png
+artifacts/figures/*.pdf
+artifacts/flows/
+artifacts/network/
+artifacts/gpu/
+artifacts/malicious/
+
+# External framework checkouts
+third_party/
+
+# Local/editor files
+.DS_Store
+.venv/
+*.mp4
+Paper.pdf
+Poster.pdf
+Slides.pdf
+NDSS25_Poster.pdf

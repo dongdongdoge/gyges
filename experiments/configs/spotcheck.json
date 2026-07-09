@@ -1,0 +1,8 @@
+{
+  "name": "spotcheck",
+  "notes": "Two LAN-style CPU points for a short artifact run on the local host. The default alpha is ceil(sqrt(N)).",
+  "runs": [
+    {"n": 10000, "message_bytes": 8, "threads": 12, "trace_row": 11, "reports": 5, "threshold": 3, "verify_protocol_trace": true},
+    {"n": 100000, "message_bytes": 8, "threads": 12, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true}
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "name": "quick",
+  "runs": [
+    {"n": 256, "message_bytes": 32, "threads": 1, "trace_row": 7, "reports": 3, "threshold": 2, "verify_protocol_trace": true},
+    {"n": 512, "message_bytes": 160, "threads": 2, "trace_row": 19, "reports": 4, "threshold": 2},
+    {"n": 1024, "message_bytes": 1024, "threads": 2, "trace_row": 31, "reports": 5, "threshold": 3}
+  ]
+}

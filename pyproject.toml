@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gyges-artifact"
+version = "0.1.0"
+description = "Artifact harness for Ring of Gyges accountable anonymous broadcast"
+requires-python = ">=3.9"
+
+[project.scripts]
+gyges-artifact = "gyges.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+

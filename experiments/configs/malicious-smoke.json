@@ -1,0 +1,11 @@
+{
+  "name": "malicious-smoke",
+  "runs": [
+    {
+      "name": "malicious-demo",
+      "clients": 8,
+      "message_bytes": 32,
+      "scenario": "all"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "alpha-sweep",
+  "notes": "Sweep the online BPC sparsity parameter alpha. Online shuffling scales as O(alpha*N), while offline DPF communication scales as O(N^1.5).",
+  "runs": [
+    {"n": 100000, "message_bytes": 8, "alpha": 64, "threads": 12, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true},
+    {"n": 100000, "message_bytes": 8, "alpha": 128, "threads": 12, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true},
+    {"n": 100000, "message_bytes": 8, "alpha": 160, "threads": 12, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true},
+    {"n": 100000, "message_bytes": 8, "alpha": 316, "threads": 12, "trace_row": 37, "reports": 5, "threshold": 3, "verify_protocol_trace": true}
+  ]
+}

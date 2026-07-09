@@ -1,0 +1,9 @@
+{
+  "name": "lan",
+  "notes": "CPU protocol path for local-area deployment settings. The default alpha is ceil(sqrt(N)).",
+  "runs": [
+    {"n": 10000, "message_bytes": 8, "threads": 12, "trace_row": 11, "reports": 5, "threshold": 3},
+    {"n": 100000, "message_bytes": 8, "threads": 12, "trace_row": 37, "reports": 5, "threshold": 3},
+    {"n": 100000, "message_bytes": 160, "threads": 12, "trace_row": 73, "reports": 5, "threshold": 3}
+  ]
+}

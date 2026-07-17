@@ -1,144 +1,88 @@
-# Gyges Artifact
+# Gyges
 
-Artifact code for **Ring of Gyges: Accountable Anonymous Broadcast via Secret-Shared Shuffle**.
+Artifact for *Ring of Gyges: Accountable Anonymous Broadcast via Secret-Shared Shuffle*.
 
-The repository contains a C++ CPU kernel, Python drivers for local and socket-based runs, a malicious-state transcript checker, and an optional Piranha GPU adapter.
+The repository contains the optimized CPU kernel, a four-relay deployment, the BPC helper, malicious-transcript tests, and the Piranha GPU kernel.
 
 ## Build
 
 ```bash
 make
-```
-
-This builds `build/gyges_core`.
-
-## Quick Checks
-
-```bash
 make test
 ```
 
-The test target runs:
+`make test` runs the C++ protocol checks, a complete local deployment, the TDX/Piranha probes, and the malicious-state cases.
 
-- C++ protocol self-tests.
-- A local end-to-end shuffle and trace flow.
-- A four-process localhost TCP cluster.
-- A structured GPU environment probe.
-- The malicious-state scenarios for the protocol rules.
-
-For the Python unit tests:
-
-```bash
-PYTHONPATH=src python3 -m unittest tests/test_artifact.py
-```
-
-## Running the Artifact
-
-Local protocol flow:
-
-```bash
-PYTHONPATH=src python3 -m gyges.cli flow \
-  --name demo-flow \
-  --clients 10000 \
-  --message-bytes 8 \
-  --threads 12 \
-  --trace-row 7 \
-  --reports 5 \
-  --threshold 3
-```
-
-Four localhost relay processes:
+## Local deployment
 
 ```bash
 PYTHONPATH=src python3 -m gyges.cli cluster \
-  --name demo-net \
+  --name demo \
   --clients 128 \
   --message-bytes 32 \
-  --trace-row 7 \
-  --reports 5 \
-  --threshold 3
+  --threads 4
 ```
 
-For a readable sanity check, pass a UTF-8 line-delimited file with one message per client:
+This starts `H` and `P0..P3` as five processes. The relays commit a common rotation, `H` delivers their BPC key views, clients upload message shares, and the output is reconstructed from relay-computed terms.
+
+For a readable batch:
 
 ```bash
 PYTHONPATH=src python3 -m gyges.cli cluster \
-  --name text-net \
+  --name messages \
   --clients 8 \
   --message-bytes 32 \
   --messages-file tests/fixtures/plaintext-messages.txt
 ```
 
-Externally managed relays:
+The reconstructed batch is in `artifacts/network/messages/reconstructed_output.jsonl`.
+
+## Deployed nodes
+
+Run one helper and four relays:
 
 ```bash
-PYTHONPATH=src python3 -m gyges.cli relay --party 0 --host 127.0.0.1 --port 9100
-PYTHONPATH=src python3 -m gyges.cli relay --party 1 --host 127.0.0.1 --port 9101
-PYTHONPATH=src python3 -m gyges.cli relay --party 2 --host 127.0.0.1 --port 9102
-PYTHONPATH=src python3 -m gyges.cli relay --party 3 --host 127.0.0.1 --port 9103
+PYTHONPATH=src python3 -m gyges.cli helper --host 0.0.0.0 --port 9200 --mode native
+PYTHONPATH=src python3 -m gyges.cli relay --party 0 --host 0.0.0.0 --port 9100
+PYTHONPATH=src python3 -m gyges.cli relay --party 1 --host 0.0.0.0 --port 9101
+PYTHONPATH=src python3 -m gyges.cli relay --party 2 --host 0.0.0.0 --port 9102
+PYTHONPATH=src python3 -m gyges.cli relay --party 3 --host 0.0.0.0 --port 9103
 ```
 
-Then:
+Submit a batch from the coordinator:
 
 ```bash
 PYTHONPATH=src python3 -m gyges.cli distributed \
-  --name deployed-demo \
-  --nodes 127.0.0.1:9100,127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103 \
-  --clients 128 \
+  --name deployed \
+  --helper helper.example:9200 \
+  --nodes p0.example:9100,p1.example:9101,p2.example:9102,p3.example:9103 \
+  --clients 10000 \
   --message-bytes 32
 ```
 
-Malicious-state run:
+The TDX helper uses the same wire protocol and BPC implementation. See [TDX helper](docs/tdx.md) for quote and TLS binding.
+
+## Experiments
 
 ```bash
-PYTHONPATH=src python3 -m gyges.cli malicious \
-  --name demo-malicious \
-  --clients 8 \
-  --message-bytes 16
-```
-
-CPU experiment sweep:
-
-```bash
+make bench
 python3 experiments/run_all.py --config experiments/configs/spotcheck.json
 python3 experiments/validate_results.py
 ```
 
-Online XOR benchmark:
+The online benchmark reports one relay party's matrix-vector XOR time. Offline LUT/BPC work and four-party validation are reported separately.
 
-```bash
-make bench
-```
+GPU setup and runs are documented in [docs/gpu-piranha.md](docs/gpu-piranha.md). Malicious cases are documented in [docs/malicious-framework.md](docs/malicious-framework.md).
 
-## Outputs
+## Run output
 
-Generated runs go under `artifacts/` and are ignored by git. The main files are:
+Each network run records:
 
-- `transcript.jsonl` or `network-transcript.jsonl`
-- `communication.csv`
-- `message_shares.jsonl`
-- `shuffle_mapping.jsonl`
-- `reconstructed_output.jsonl`
-- `reconstruction-check.json`
-- `summary.md`
+- `scenario.json`: session, helper mode, and commitments
+- `network-transcript.jsonl`: framed TCP events
+- `network-communication.csv`: communication by actor and phase
+- `reconstructed_output.jsonl`: messages recovered from computed terms
+- `reconstruction-check.json`: term agreement and batch checks
+- `network-servers.json`: relay timings and term digests
 
-## Scope
-
-The CPU path implements the protocol flow: client sharing, helper BPC material, four relay-party local shuffle, reconstruction, and selective tracing. The localhost cluster uses real TCP sockets between the driver and four relay subprocesses.
-
-The default BPC provider is a matrix-based four-party one-bit provider with actual serialized key-byte accounting. It is written to the same interface a Boyle/FSS-backed provider would use.
-
-When `alpha` is omitted, CPU runs use `ceil(sqrt(N))` as the BPC share sparsity target. Experiment outputs record the derived value.
-
-The malicious code is a separate state-machine transcript checker. It follows the one-malicious-relay threat model and checks that ambiguous cases keep the flow moving through repair, dummy output, or candidate reconstruction.
-
-GPU support is optional. The Piranha adapter is included, but GPU numbers are produced only on a CUDA/Piranha host.
-
-## Documentation
-
-- [Artifact workflow](docs/artifact.md)
-- [Protocol mapping](docs/protocol-mapping.md)
-- [Malicious handling](docs/malicious-framework.md)
-- [Malicious reduction proof](docs/malicious-reduction-proof.md)
-- [Evaluation notes](docs/evaluation.md)
-- [Piranha GPU notes](docs/gpu-piranha.md)
+Generated runs live under `artifacts/` and are not committed.

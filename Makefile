@@ -36,6 +36,7 @@ test: $(CORE)
 	$(CORE) selftest
 	PYTHONPATH=src python3 -m gyges.cli flow --name test-flow --clients 128 --message-bytes 16 --threads 2 --trace-row 9 --reports 3 --threshold 2
 	PYTHONPATH=src python3 -m gyges.cli cluster --name test-network --clients 32 --message-bytes 16 --threads 2 --trace-row 5 --reports 3 --threshold 2
+	PYTHONPATH=src python3 -m gyges.cli tdx-probe
 	PYTHONPATH=src python3 -m gyges.cli gpu-probe --output artifacts/gpu/test-probe.json
 	PYTHONPATH=src python3 -m gyges.cli malicious --name test-malicious --clients 8 --message-bytes 16
 	python3 experiments/validate_results.py --skip-csv

@@ -16,12 +16,14 @@ from gyges.network import (
     build_distributed_arg_parser,
     build_relay_arg_parser,
     config_from_args as network_config_from_args,
+    helper_client_from_args,
     parse_nodes,
     run_distributed,
     run_local_cluster,
     run_network,
     serve_relay,
 )
+from gyges.helper import build_arg_parser as build_helper_arg_parser, serve_helper
 from gyges.gpu import (
     build_install_arg_parser as build_gpu_install_arg_parser,
     build_probe_arg_parser as build_gpu_probe_arg_parser,
@@ -36,6 +38,10 @@ from gyges.malicious import (
     build_arg_parser as build_malicious_arg_parser,
     config_from_args as malicious_config_from_args,
     run_malicious,
+)
+from gyges.tdx import (
+    build_probe_arg_parser as build_tdx_probe_arg_parser,
+    probe_from_args,
 )
 
 
@@ -56,7 +62,7 @@ def run_core(args: list[str]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Gyges artifact wrapper")
+    parser = argparse.ArgumentParser(description="Gyges protocol runner")
     parser.add_argument("command", nargs="?")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     ns = parser.parse_args()
@@ -89,8 +95,29 @@ def main() -> None:
         result = run_distributed(
             network_config_from_args(distributed_args),
             parse_nodes(distributed_args.nodes),
+            helper_client_from_args(distributed_args),
         )
         print(json.dumps(result, indent=2, sort_keys=True))
+        return
+
+    if ns.command == "helper":
+        helper_parser = build_helper_arg_parser()
+        helper_args = helper_parser.parse_args(ns.args)
+        serve_helper(
+            host=helper_args.host,
+            port=helper_args.port,
+            mode=helper_args.mode,
+            ready_file=helper_args.ready_file,
+            tls_certificate=helper_args.tls_cert,
+            tls_private_key=helper_args.tls_key,
+            relay_ca=helper_args.relay_ca,
+        )
+        return
+
+    if ns.command == "tdx-probe":
+        probe_parser = build_tdx_probe_arg_parser()
+        probe_args = probe_parser.parse_args(ns.args)
+        print(json.dumps(probe_from_args(probe_args), indent=2, sort_keys=True))
         return
 
     if ns.command == "relay":
@@ -101,6 +128,8 @@ def main() -> None:
             host=relay_args.host,
             port=relay_args.port,
             ready_file=relay_args.ready_file,
+            tls_certificate=relay_args.tls_cert,
+            tls_private_key=relay_args.tls_key,
         )
         return
 

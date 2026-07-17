@@ -20,6 +20,11 @@ from gyges.malicious import (  # noqa: E402
     run_rmc_three_copy,
     run_wcs_check,
 )
+from gyges.tdx import (
+    ConfigfsTsmQuoteProvider,
+    binding_report_data,
+    probe_tdx,
+)  # noqa: E402
 
 
 class GygesArtifactTest(unittest.TestCase):
@@ -114,7 +119,9 @@ class GygesArtifactTest(unittest.TestCase):
         trace = json.loads((out / "trace.json").read_text(encoding="utf-8"))
         self.assertEqual(trace["row"], 11)
         self.assertFalse(trace["trace_aborted"])
-        check = json.loads((out / "reconstruction-check.json").read_text(encoding="utf-8"))
+        check = json.loads(
+            (out / "reconstruction-check.json").read_text(encoding="utf-8")
+        )
         self.assertEqual(check["reconstruction_source"], "computed-output-terms")
         self.assertTrue(check["matches_direct_permutation"])
         self.assertTrue(check["computed_reconstruction_matches_expected"])
@@ -161,20 +168,28 @@ class GygesArtifactTest(unittest.TestCase):
         )
         result = json.loads(completed.stdout)
         self.assertTrue(result["input_output_multiset_equal"])
-        self.assertTrue(result["network_reconstruction_matches_expected"])
+        self.assertTrue(result["network_reconstruction_valid"])
+        self.assertEqual(result["reconstruction_source"], "computed-output-terms")
         self.assertTrue(result["order_changed"])
 
         input_rows = [
             json.loads(line)
-            for line in (out / "input_messages.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in (out / "input_messages.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
         ]
         output_rows = [
             json.loads(line)
-            for line in (out / "reconstructed_output.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in (out / "reconstructed_output.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
         ]
-        check = json.loads((out / "reconstruction-check.json").read_text(encoding="utf-8"))
+        check = json.loads(
+            (out / "reconstruction-check.json").read_text(encoding="utf-8")
+        )
         self.assertEqual(check["reconstruction_source"], "computed-output-terms")
-        self.assertTrue(check["matches_direct_permutation"])
+        self.assertTrue(check["valid"])
+        self.assertFalse(check["mapping_exported"])
         input_text = [row["message_text"] for row in input_rows]
         output_text = [row["message_text"] for row in output_rows]
         self.assertEqual(input_text, expected)
@@ -215,17 +230,26 @@ class GygesArtifactTest(unittest.TestCase):
             env=env,
         )
         result = json.loads(completed.stdout)
-        self.assertEqual(result["transport"], "localhost-tcp-jsonl-subprocess-relays")
-        self.assertEqual(len(result["server_ports"]), 4)
-        self.assertGreater(result["actual_tcp_jsonl_bytes"], 0)
+        self.assertEqual(result["transport"], "tcp-framed-subprocess-nodes")
+        self.assertEqual(result["helper_mode"], "native")
+        self.assertEqual(len(result["server_nodes"]), 4)
+        self.assertGreater(result["actual_framed_tcp_bytes"], 0)
         self.assertEqual(result["online_server_shuffle_bytes"], 0)
         self.assertTrue(result["duplicate_terms_match"])
-        self.assertTrue(result["network_reconstruction_matches_expected"])
+        self.assertTrue(result["network_reconstruction_valid"])
         self.assertTrue(result["input_output_multiset_equal"])
         self.assertTrue(result["order_changed"])
-        check = json.loads((out / "reconstruction-check.json").read_text(encoding="utf-8"))
+        check = json.loads(
+            (out / "reconstruction-check.json").read_text(encoding="utf-8")
+        )
         self.assertEqual(check["reconstruction_source"], "computed-output-terms")
-        self.assertTrue(check["matches_direct_permutation"])
+        self.assertTrue(check["valid"])
+        self.assertFalse(check["mapping_exported"])
+        self.assertFalse((out / "shuffle_mapping.jsonl").exists())
+        scenario = json.loads((out / "scenario.json").read_text(encoding="utf-8"))
+        self.assertEqual(scenario["helper"]["mode"], "native")
+        self.assertIn("base_commitment", scenario["helper"])
+        self.assertNotIn("base", scenario["helper"])
         for name in [
             "network-transcript.jsonl",
             "network-communication.csv",
@@ -237,19 +261,42 @@ class GygesArtifactTest(unittest.TestCase):
         ]:
             self.assertTrue((out / name).exists(), name)
 
+    def test_tdx_binding_covers_nonce_token_and_tls_certificate(self) -> None:
+        nonce = bytes(range(32))
+        token = "11" * 32
+        certificate = b"test-certificate-der"
+        report_data = binding_report_data(nonce, token, certificate)
+        self.assertEqual(len(report_data), 64)
+        self.assertNotEqual(
+            report_data,
+            binding_report_data(bytes(reversed(nonce)), token, certificate),
+        )
+        self.assertNotEqual(
+            report_data, binding_report_data(nonce, "22" * 32, certificate),
+        )
+        self.assertNotEqual(
+            report_data, binding_report_data(nonce, token, certificate + b"x"),
+        )
+
+    def test_tdx_probe_is_structured(self) -> None:
+        result = probe_tdx()
+        self.assertEqual(result.report_root, "/sys/kernel/config/tsm/report")
+        self.assertIsInstance(result.configfs_available, bool)
+        self.assertIsInstance(result.quote_generation_available, bool)
+
+    def test_tdx_quote_provider_fails_closed_without_configfs(self) -> None:
+        provider = ConfigfsTsmQuoteProvider(ROOT / "artifacts" / "missing-tsm-root")
+        with self.assertRaisesRegex(
+            RuntimeError, "TSM report interface is unavailable"
+        ):
+            provider.quote(bytes(64))
+
     def test_gpu_probe_is_structured(self) -> None:
         out = ROOT / "artifacts" / "gpu" / "unit-probe.json"
         env = os.environ.copy()
         env["PYTHONPATH"] = str(ROOT / "src")
         completed = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "gyges.cli",
-                "gpu-probe",
-                "--output",
-                str(out),
-            ],
+            [sys.executable, "-m", "gyges.cli", "gpu-probe", "--output", str(out),],
             cwd=ROOT,
             check=True,
             text=True,
@@ -298,19 +345,20 @@ class GygesArtifactTest(unittest.TestCase):
         by_name = {item["name"]: item for item in sessions}
         for item in sessions:
             self.assertFalse(item["final_state"]["assumption_violations"], item["name"])
-            self.assertFalse(item["final_state"]["deferred_client_accusations"], item["name"])
-            self.assertFalse(item["final_state"]["deferred_party_accusations"], item["name"])
+            self.assertFalse(
+                item["final_state"]["deferred_client_accusations"], item["name"]
+            )
+            self.assertFalse(
+                item["final_state"]["deferred_party_accusations"], item["name"]
+            )
         self.assertEqual(
-            by_name["wcs-rule1-three-complaints"]["final_state"]["Cc"],
-            ["C0"],
+            by_name["wcs-rule1-three-complaints"]["final_state"]["Cc"], ["C0"],
         )
         self.assertEqual(
-            by_name["rmc-rule9-10-cross-two-candidates"]["final_state"]["Pc"],
-            ["P1"],
+            by_name["rmc-rule9-10-cross-two-candidates"]["final_state"]["Pc"], ["P1"],
         )
         self.assertIn(
-            "P0",
-            by_name["rmc-rule9-10-cross-two-candidates"]["final_state"]["Ph"],
+            "P0", by_name["rmc-rule9-10-cross-two-candidates"]["final_state"]["Ph"],
         )
         amortized = by_name["amortized-pending-client-resolution"]
         self.assertEqual(amortized["final_state"]["Pc"], ["P0"])
@@ -326,7 +374,9 @@ class GygesArtifactTest(unittest.TestCase):
             "known-corrupt-accuser",
         )
 
-    def test_malicious_pending_client_conflict_resolves_after_pc_reduction(self) -> None:
+    def test_malicious_pending_client_conflict_resolves_after_pc_reduction(
+        self,
+    ) -> None:
         state = MaliciousStateMachine()
         run_wcs_check(
             state,
@@ -340,10 +390,7 @@ class GygesArtifactTest(unittest.TestCase):
         self.assertEqual(len(state.client_conflicts["C4"]), 1)
 
         run_rmc_three_copy(
-            state,
-            bad_party="P0",
-            complaint_count=2,
-            term="later-output-term",
+            state, bad_party="P0", complaint_count=2, term="later-output-term",
         )
         self.assertEqual(state.possible_corrupt_parties, {"P0"})
         self.assertIn("P1", state.honest_parties)
@@ -354,34 +401,41 @@ class GygesArtifactTest(unittest.TestCase):
     def test_malicious_disjoint_server_conflicts_flag_model_violation(self) -> None:
         state = MaliciousStateMachine()
         result = run_disjoint_server_conflict_counterexample(state)
-        self.assertEqual(result["counterexample_scope"], "violates static at-most-one-corrupted-relay assumption")
+        self.assertEqual(
+            result["counterexample_scope"],
+            "violates static at-most-one-corrupted-relay assumption",
+        )
         self.assertEqual(state.possible_corrupt_parties, set())
         self.assertTrue(state.assumption_violations)
-        self.assertEqual(state.assumption_violations[0]["kind"], "disjoint_party_conflict")
+        self.assertEqual(
+            state.assumption_violations[0]["kind"], "disjoint_party_conflict"
+        )
 
-    def test_malicious_finite_server_reduction_contains_known_cheater_complaint(self) -> None:
+    def test_malicious_finite_server_reduction_contains_known_cheater_complaint(
+        self,
+    ) -> None:
         state = MaliciousStateMachine()
         result = run_finite_server_reduction(
-            state,
-            message_bytes=16,
-            seed=0x4759474553,
+            state, message_bytes=16, seed=0x4759474553,
         )
         self.assertTrue(result["pending_client_complaint"]["flow_continues"])
-        self.assertEqual(result["pending_client_complaint"]["resolution"], "pending-ambiguous")
+        self.assertEqual(
+            result["pending_client_complaint"]["resolution"], "pending-ambiguous"
+        )
         self.assertEqual(state.possible_corrupt_parties, {"P2"})
         self.assertIn("P0", state.honest_parties)
         self.assertIn("P1", state.honest_parties)
         self.assertNotIn("C5", state.corrupt_clients)
         self.assertFalse(state.client_conflicts)
-        self.assertEqual(state.resolved_client_conflicts[0]["known_corrupt_accusers"], ["P2"])
+        self.assertEqual(
+            state.resolved_client_conflicts[0]["known_corrupt_accusers"], ["P2"]
+        )
         self.assertEqual(state.transitions[-1].rule, "Rule-4/5/6")
 
     def test_malicious_model_violation_defers_client_blame(self) -> None:
         state = MaliciousStateMachine()
         result = run_post_violation_conservative_client(
-            state,
-            message_bytes=16,
-            seed=0x4759474553,
+            state, message_bytes=16, seed=0x4759474553,
         )
         self.assertTrue(state.assumption_violations)
         self.assertTrue(result["post_violation_wcs"]["flow_continues"])

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gyges-artifact"
 version = "0.1.0"
-description = "Artifact harness for Ring of Gyges accountable anonymous broadcast"
+description = "Gyges secret-shared shuffle implementation"
 requires-python = ">=3.9"
 
 [project.scripts]
@@ -16,4 +16,3 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
-

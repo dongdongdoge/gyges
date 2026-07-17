@@ -43,6 +43,6 @@ PYTHONPATH=src python3 -m gyges.cli gpu-run \
 
 Successful runs write logs under `artifacts/gpu/<name>/` and append a result row to `artifacts/results/gpu-piranha.csv`.
 
-## Scope
+## Kernel
 
 This adapter follows the GPU `w/o sparsity` mode: BPC operands are lifted to 64-bit lanes, and longer messages are split into 64-bit chunks. Sparse CPU BPC optimizations are not claimed for the GPU path.

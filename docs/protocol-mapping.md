@@ -1,30 +1,17 @@
-# Protocol Mapping
+# Protocol map
 
-This is a quick map from protocol components to files.
-
-| Protocol | Implementation |
+| Component | Code |
 | --- | --- |
-| `Pi_BPC` | `SparseBpcProvider` in `cpp/gyges_core.cpp`; JSONL key delivery in `src/gyges/network.py` |
-| `Pi_MSG` | RSS-style chunk sharing in `cpp/gyges_core.cpp` and `src/gyges/flow.py` |
-| `Pi_WCS` | fast-path fault hook in C++; full state-machine cases in `src/gyges/malicious.py` |
-| `Pi_4PS` | `silent_shuffle_one_party` for one relay party; `silent_shuffle` for validation |
-| `Pi_RMC` | honest reconstruction in C++; malicious reconstruction cases in `src/gyges/malicious.py` |
+| `Pi_BPC` | `gyges.bpc`, `gyges.helper`, relay rotation in `gyges.network` |
+| `Pi_MSG` | RSS chunk sharing in `gyges.flow`; framed uploads in `gyges.network` |
+| `Pi_4PS` | optimized C++ kernel and `RelayServer.run_shuffle` |
+| `Pi_RMC` | computed-term reconstruction; malicious cases in `gyges.malicious` |
 | `Pi_Blame` | `MaliciousStateMachine` |
-| `Pi_4PT` | `trace_message` in C++; flow/network trace output in `trace.json` |
-| `Pi_Scale` | `--threads` in the C++ kernel; optional Piranha GPU adapter |
+| `Pi_4PT` | C++ trace path and flow trace records |
+| `Pi_Scale` | C++ threads and Piranha adapter |
 
-## Actors
+`H` creates the base BPC inside its own process. It sends each relay only the DPF/RSS view held by that party. `P0..P3` derive the non-linear rotation from a commit/reveal transcript; the helper never receives the rotation.
 
-- `C`: clients
-- `P0..P3`: relay parties
-- `H`: helper for BPC preprocessing and commitments
-- `D`: policy/trace gate
-- `B`: bulletin board
+The deployed path uses length-prefixed TCP frames. During `Pi_4PS`, each relay reads only local BPC/message shares and sends no messages to another relay. Reconstruction consumes the ten diagonal/cross terms returned by the four relays.
 
-## Notes
-
-The CPU performance number reported by the artifact is the selected party's `shuffle_seconds`, not the sum over four parties. The all-party path is still run for validation.
-
-The localhost cluster is real TCP between the driver and four relay subprocesses. During `RUN_SHUFFLE`, the relays do not talk to each other; this is the zero online server-server communication path.
-
-The default BPC provider is a matrix-based four-party one-bit provider. It reports actual serialized key bytes and can be replaced behind the same relay-side interface.
+The TDX bridge places `H` in a Trust Domain and binds its TLS certificate and one-time session token into `TDREPORT.report_data`. The four relay roles remain ordinary, mutually isolated MPC parties.

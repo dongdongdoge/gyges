@@ -7,95 +7,30 @@ import hashlib
 import json
 import math
 import os
-import signal
+import secrets
+import ssl
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable
 
+from gyges.bpc import derive_rotation, eval_key_rows, matrix_params, rotation_commit
 from gyges.flow import (
-    MASK64,
     ROOT,
-    SplitMix64,
     chunks_for_bytes,
     chunks_to_bytes,
-    digest_bytes,
-    digest_ints,
     decode_message_text,
+    digest_bytes,
     load_message_batch,
-    mix_seed,
     share_message_chunks,
     write_input_messages,
     write_json,
     write_message_shares,
-    write_reconstructed_output,
-    write_reconstruction_check,
-    write_shuffle_mapping,
 )
-
-
-def ceil_div(value: int, divisor: int) -> int:
-    return (value + divisor - 1) // divisor
-
-
-def sorted_toggle(values: list[int], value: int) -> list[int]:
-    out = list(values)
-    try:
-        out.remove(value)
-    except ValueError:
-        out.append(value)
-    out.sort()
-    return out
-
-
-def sorted_unique(values: list[int]) -> list[int]:
-    return sorted(set(values))
-
-
-def make_base_rotation(n: int, seed: int) -> tuple[list[int], list[int], list[int], list[int]]:
-    base = list(range(n))
-    helper_rng = SplitMix64(mix_seed(seed, 0xB9C0, 1))
-    for i in range(n, 1, -1):
-        j = helper_rng.uniform_u32(i)
-        base[i - 1], base[j] = base[j], base[i - 1]
-
-    rotation = list(range(n))
-    relay_rng = SplitMix64(mix_seed(seed, 0xB9C0, 2))
-    for i in range(n, 1, -1):
-        j = relay_rng.uniform_u32(i)
-        rotation[i - 1], rotation[j] = rotation[j], rotation[i - 1]
-
-    row_for_column = [0] * n
-    column_for_row = [0] * n
-    for col in range(n):
-        row = rotation[base[col]]
-        row_for_column[col] = row
-        column_for_row[row] = col
-    return base, rotation, row_for_column, column_for_row
-
-
-def sample_sparse_set(
-    *, bound: int, target: int, seed: int, column: int, domain: int
-) -> list[int]:
-    target = min(target, bound)
-    if target * 2 >= bound:
-        out = list(range(bound))
-        rng = SplitMix64(mix_seed(seed, column, domain, 0x5A7))
-        for i in range(bound, 1, -1):
-            j = rng.uniform_u32(i)
-            out[i - 1], out[j] = out[j], out[i - 1]
-        return sorted(out[:target])
-
-    out: list[int] = []
-    rng = SplitMix64(mix_seed(seed, column, domain, 0x5A7))
-    while len(out) < target:
-        need = target - len(out)
-        draw = need + need // 8 + 4
-        for _ in range(draw):
-            out.append(rng.uniform_u32(bound))
-        out = sorted_unique(out)
-    return out[:target]
+from gyges.helper import HelperClientConfig, parse_endpoint, prepare_bpc
+from gyges.primitives import MASK64
+from gyges.wire import read_frame, request, write_frame
 
 
 @dataclass(frozen=True)
@@ -114,6 +49,7 @@ class NetworkConfig:
     host: str = "127.0.0.1"
     sample_messages: int = 64
     messages_file: Path | None = None
+    relay_ca: Path | None = None
 
 
 @dataclass
@@ -170,93 +106,13 @@ class NetworkRecorder:
         return totals
 
 
-def matrix_params(n: int, alpha: int) -> dict[str, int]:
-    matrix_rows = math.ceil(math.sqrt(n))
-    matrix_cols = ceil_div(n, matrix_rows)
-    row_weight = min(matrix_rows, max(1, math.ceil(math.sqrt(alpha))))
-    col_weight = min(matrix_cols, max(1, ceil_div(alpha, row_weight)))
-    return {
-        "matrix_rows": matrix_rows,
-        "matrix_cols": matrix_cols,
-        "row_weight": row_weight,
-        "col_weight": col_weight,
-    }
-
-
-def column_key_tuple(
-    *, config: NetworkConfig, base: list[int], column: int, params: dict[str, int]
-) -> list[dict[str, list[int]]]:
-    point = base[column]
-    target_row = point // params["matrix_cols"]
-    target_col = point % params["matrix_cols"]
-    row_mask = sample_sparse_set(
-        bound=params["matrix_rows"],
-        target=params["row_weight"],
-        seed=config.seed,
-        column=column,
-        domain=0xD0F00D01,
-    )
-    col_mask = sample_sparse_set(
-        bound=params["matrix_cols"],
-        target=params["col_weight"],
-        seed=config.seed,
-        column=column,
-        domain=0xD0F00D02,
-    )
-    return [
-        {
-            "row_mask": sorted_toggle(row_mask, target_row),
-            "col_mask": sorted_toggle(col_mask, target_col),
-        },
-        {"row_mask": row_mask, "col_mask": col_mask},
-        {"row_mask": row_mask, "col_mask": sorted_toggle(col_mask, target_col)},
-        {"row_mask": sorted_toggle(row_mask, target_row), "col_mask": col_mask},
-    ]
-
-
-def build_bpc_key_shares(
-    config: NetworkConfig, base: list[int], params: dict[str, int]
-) -> list[dict[str, Any]]:
-    by_party = [{"party": party, "components": {}} for party in range(4)]
-    for component in range(4):
-        for party in range(4):
-            if component != party:
-                by_party[party]["components"][str(component)] = []
-
-    for column in range(config.clients):
-        tuple_keys = column_key_tuple(config=config, base=base, column=column, params=params)
-        for party in range(4):
-            for component in range(4):
-                if component != party:
-                    by_party[party]["components"][str(component)].append(
-                        tuple_keys[component]
-                    )
-    return by_party
-
-
-def serialized_dpf_key_bytes(config: NetworkConfig, params: dict[str, int]) -> int:
-    per_key = 8 + ceil_div(params["matrix_rows"], 8) + ceil_div(params["matrix_cols"], 8)
-    return config.clients * 4 * per_key
-
-
-def eval_key_rows(key: dict[str, list[int]], *, rotation: list[int], matrix_cols: int) -> list[int]:
-    rows: list[int] = []
-    for matrix_row in key["row_mask"]:
-        base = matrix_row * matrix_cols
-        for matrix_col in key["col_mask"]:
-            base_index = base + matrix_col
-            if base_index < len(rotation):
-                rows.append(rotation[base_index])
-    return sorted_unique(rows)
-
-
 def term_id_diag(component: int) -> str:
     return f"d{component}"
 
 
 def term_id_cross(left: int, right: int) -> str:
-    a, b = sorted((left, right))
-    return f"c{a}{b}"
+    first, second = sorted((left, right))
+    return f"c{first}{second}"
 
 
 def empty_terms(n: int, chunks: int, term_ids: list[str]) -> dict[str, list[list[int]]]:
@@ -264,13 +120,15 @@ def empty_terms(n: int, chunks: int, term_ids: list[str]) -> dict[str, list[list
 
 
 def xor_chunks_into(dst: list[int], src: list[int]) -> None:
-    for idx, value in enumerate(src):
-        dst[idx] = (dst[idx] ^ value) & MASK64
+    for index, value in enumerate(src):
+        dst[index] = (dst[index] ^ value) & MASK64
 
 
 class RelayServer:
     def __init__(self, party: int) -> None:
         self.party = party
+        self.session_id: str | None = None
+        self.rotation_contribution: bytes | None = None
         self.config: dict[str, Any] = {}
         self.rotation: list[int] = []
         self.params: dict[str, int] = {}
@@ -278,93 +136,123 @@ class RelayServer:
         self.bpc_components: dict[int, list[dict[str, list[int]]]] = {}
         self.shutdown_event: asyncio.Event | None = None
 
-    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        raw = await reader.readline()
-        request = json.loads(raw.decode("utf-8"))
-        command = request["command"]
-        shutdown_requested = False
-        if command == "CONFIG":
-            self.config = request["config"]
-            self.rotation = request["rotation"]
-            self.params = request["matrix_params"]
-            response = {"ok": True, "party": self.party, "listening": True}
-        elif command == "BPC_KEYS":
-            self.bpc_components = {
-                int(component): keys
-                for component, keys in request["components"].items()
-            }
-            response = {
-                "ok": True,
-                "party": self.party,
-                "bpc_components": sorted(self.bpc_components),
-                "keys": sum(len(keys) for keys in self.bpc_components.values()),
-            }
-        elif command == "MESSAGE_SHARES":
-            self.message_components = {
-                int(component): shares
-                for component, shares in request["components"].items()
-            }
-            response = {
-                "ok": True,
-                "party": self.party,
-                "message_components": sorted(self.message_components),
-                "shares": sum(len(shares) for shares in self.message_components.values()),
-            }
-        elif command == "RUN_SHUFFLE":
-            response = self.run_shuffle()
-        elif command == "SHUTDOWN":
-            shutdown_requested = True
-            response = {"ok": True, "party": self.party, "shutdown": True}
-        else:
-            response = {"ok": False, "error": f"unknown command {command}"}
-        encoded = (json.dumps(response, sort_keys=True) + "\n").encode("utf-8")
-        writer.write(encoded)
-        await writer.drain()
+    def _check_session(self, request_value: dict[str, Any]) -> None:
+        if request_value.get("session_id") != self.session_id:
+            raise RuntimeError("relay session mismatch")
+
+    async def handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        shutdown = False
+        try:
+            request_value, _ = await read_frame(reader)
+            command = request_value.get("command")
+            if command == "ROTATION_COMMIT":
+                self.session_id = request_value["session_id"]
+                self.rotation_contribution = secrets.token_bytes(32)
+                response = {
+                    "ok": True,
+                    "party": self.party,
+                    "commitment": rotation_commit(
+                        self.session_id, self.party, self.rotation_contribution
+                    ),
+                }
+            elif command == "ROTATION_REVEAL":
+                self._check_session(request_value)
+                if self.rotation_contribution is None:
+                    raise RuntimeError("rotation contribution is not committed")
+                response = {
+                    "ok": True,
+                    "party": self.party,
+                    "contribution_hex": self.rotation_contribution.hex(),
+                }
+            elif command == "CONFIG":
+                self._check_session(request_value)
+                self.config = request_value["config"]
+                self.rotation = request_value["rotation"]
+                self.params = request_value["matrix_params"]
+                response = {"ok": True, "party": self.party}
+            elif command == "BPC_KEYS":
+                self._check_session(request_value)
+                self.bpc_components = {
+                    int(component): keys
+                    for component, keys in request_value["components"].items()
+                }
+                response = {
+                    "ok": True,
+                    "party": self.party,
+                    "components": sorted(self.bpc_components),
+                    "keys": sum(len(keys) for keys in self.bpc_components.values()),
+                }
+            elif command == "MESSAGE_SHARES":
+                self._check_session(request_value)
+                self.message_components = {
+                    int(component): shares
+                    for component, shares in request_value["components"].items()
+                }
+                response = {
+                    "ok": True,
+                    "party": self.party,
+                    "components": sorted(self.message_components),
+                }
+            elif command == "RUN_SHUFFLE":
+                self._check_session(request_value)
+                response = await asyncio.to_thread(self.run_shuffle)
+            elif command == "SHUTDOWN":
+                shutdown = True
+                response = {"ok": True, "party": self.party, "shutdown": True}
+            else:
+                response = {"ok": False, "error": f"unknown relay command {command}"}
+        except Exception as exc:
+            response = {"ok": False, "party": self.party, "error": str(exc)}
+
+        await write_frame(writer, response)
         writer.close()
         await writer.wait_closed()
-        if shutdown_requested and self.shutdown_event is not None:
+        if shutdown and self.shutdown_event is not None:
             self.shutdown_event.set()
 
     def run_shuffle(self) -> dict[str, Any]:
+        if not self.config or not self.bpc_components or not self.message_components:
+            raise RuntimeError("relay is missing config, BPC keys, or message shares")
         start = time.perf_counter()
         n = int(self.config["clients"])
         chunks = int(self.config["chunks"])
         known = [component for component in range(4) if component != self.party]
         term_ids = [term_id_diag(component) for component in known]
-        for i, left in enumerate(known):
-            for right in known[i + 1 :]:
-                term_ids.append(term_id_cross(left, right))
+        term_ids.extend(
+            term_id_cross(left, right)
+            for index, left in enumerate(known)
+            for right in known[index + 1 :]
+        )
         terms = empty_terms(n, chunks, term_ids)
 
         for column in range(n):
             for bpc_component in known:
-                key = self.bpc_components[bpc_component][column]
                 rows = eval_key_rows(
-                    key,
+                    self.bpc_components[bpc_component][column],
                     rotation=self.rotation,
                     matrix_cols=int(self.params["matrix_cols"]),
                 )
-                diag_share = self.message_components[bpc_component][column]
-                diag_term = term_id_diag(bpc_component)
+                diagonal = self.message_components[bpc_component][column]
                 for row in rows:
-                    xor_chunks_into(terms[diag_term][row], diag_share)
+                    xor_chunks_into(terms[term_id_diag(bpc_component)][row], diagonal)
                 for message_component in known:
                     if message_component == bpc_component:
                         continue
-                    cross_term = term_id_cross(bpc_component, message_component)
-                    message_share = self.message_components[message_component][column]
+                    cross = self.message_components[message_component][column]
+                    term = term_id_cross(bpc_component, message_component)
                     for row in rows:
-                        xor_chunks_into(terms[cross_term][row], message_share)
+                        xor_chunks_into(terms[term][row], cross)
 
-        term_digest = hashlib.sha256(
-            json.dumps(terms, sort_keys=True).encode("utf-8")
-        ).hexdigest()
         return {
             "ok": True,
             "party": self.party,
             "known_components": known,
             "seconds": time.perf_counter() - start,
-            "term_digest": term_digest,
+            "term_digest": hashlib.sha256(
+                json.dumps(terms, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            ).hexdigest(),
             "terms": terms,
         }
 
@@ -373,74 +261,55 @@ async def send_request(
     *,
     host: str,
     port: int,
-    request: dict[str, Any],
+    value: dict[str, Any],
     recorder: NetworkRecorder,
     round_id: int,
     phase: str,
     src: str,
     dst: str,
     kind: str,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> dict[str, Any]:
-    reader, writer = await asyncio.open_connection(host, port)
-    payload = (json.dumps(request, sort_keys=True) + "\n").encode("utf-8")
-    writer.write(payload)
-    await writer.drain()
+    reply = await request(
+        host,
+        port,
+        value,
+        ssl_context=ssl_context,
+        server_hostname=host if ssl_context is not None else None,
+    )
     recorder.record(
         round_id=round_id,
         phase=phase,
         src=src,
         dst=dst,
         kind=kind,
-        bytes_count=len(payload),
+        bytes_count=reply.sent_bytes,
         direction="send",
-        metadata={"port": port},
+        metadata={"host": host, "port": port},
     )
-    raw = await reader.readline()
     recorder.record(
         round_id=round_id,
         phase=phase,
         src=dst,
         dst=src,
         kind=f"{kind}-ack",
-        bytes_count=len(raw),
+        bytes_count=reply.received_bytes,
         direction="recv",
-        metadata={"port": port},
+        metadata={"host": host, "port": port},
     )
-    writer.close()
-    await writer.wait_closed()
-    return json.loads(raw.decode("utf-8"))
+    if reply.value.get("ok") is not True:
+        raise RuntimeError(f"{dst} rejected {kind}: {reply.value}")
+    return reply.value
 
 
-def write_network_events(path: Path, events: list[NetworkEvent]) -> None:
-    with path.open("w", encoding="utf-8") as f:
-        for event in events:
-            f.write(json.dumps(asdict(event), sort_keys=True) + "\n")
+async def _parallel(calls: list[Awaitable[dict[str, Any]]]) -> list[dict[str, Any]]:
+    return list(await asyncio.gather(*calls))
 
 
-def write_network_csv(path: Path, events: list[NetworkEvent]) -> None:
-    with path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                "round",
-                "phase",
-                "src",
-                "dst",
-                "kind",
-                "direction",
-                "bytes",
-                "metadata",
-            ],
-        )
-        writer.writeheader()
-        for event in events:
-            row = asdict(event)
-            row["metadata"] = json.dumps(row["metadata"], sort_keys=True)
-            writer.writerow(row)
-
-
-def select_global_terms(server_results: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
-    selected: dict[str, Any] = {}
+def select_global_terms(
+    server_results: list[dict[str, Any]],
+) -> tuple[dict[str, list[list[int]]], bool]:
+    selected: dict[str, list[list[int]]] = {}
     duplicates_match = True
     for result in server_results:
         for term_id, rows in result["terms"].items():
@@ -452,84 +321,98 @@ def select_global_terms(server_results: list[dict[str, Any]]) -> tuple[dict[str,
 
 
 def reconstruct_from_terms(
-    *, config: NetworkConfig, terms: dict[str, list[list[int]]]
+    config: NetworkConfig, terms: dict[str, list[list[int]]]
 ) -> list[bytes]:
-    output: list[bytes] = []
-    expected_terms = ["d0", "d1", "d2", "d3", "c01", "c02", "c03", "c12", "c13", "c23"]
-    missing = [term for term in expected_terms if term not in terms]
+    expected = ["d0", "d1", "d2", "d3", "c01", "c02", "c03", "c12", "c13", "c23"]
+    missing = [term for term in expected if term not in terms]
     if missing:
-        raise RuntimeError(f"missing terms from relay servers: {missing}")
+        raise RuntimeError(f"missing computed output terms: {missing}")
+
+    output = []
     chunks = chunks_for_bytes(config.message_bytes)
     for row in range(config.clients):
-        out_chunks = [0] * chunks
-        for term in expected_terms:
-            xor_chunks_into(out_chunks, terms[term][row])
-        output.append(chunks_to_bytes(out_chunks, config.message_bytes))
+        value = [0] * chunks
+        for term in expected:
+            xor_chunks_into(value, terms[term][row])
+        output.append(chunks_to_bytes(value, config.message_bytes))
     return output
 
 
-def write_output_from_bytes(path: Path, output: list[bytes], column_for_row: list[int]) -> None:
-    with path.open("w", encoding="utf-8") as f:
-        for row, message in enumerate(output):
-            record = {
+def write_reconstructed_output(path: Path, output: list[bytes], limit: int) -> None:
+    with path.open("w", encoding="utf-8") as stream:
+        for row, message in enumerate(output[:limit]):
+            record: dict[str, Any] = {
                 "row": row,
-                "reconstructed_from_client": column_for_row[row],
                 "message_hex": message.hex(),
                 "message_sha256": hashlib.sha256(message).hexdigest(),
+                "source": "computed-output-terms",
             }
             text = decode_message_text(message)
             if text is not None:
                 record["message_text"] = text
-            f.write(json.dumps(record, sort_keys=True) + "\n")
+            stream.write(json.dumps(record, sort_keys=True) + "\n")
 
 
-def write_network_summary(
+def write_network_events(path: Path, events: list[NetworkEvent]) -> None:
+    with path.open("w", encoding="utf-8") as stream:
+        for event in events:
+            stream.write(json.dumps(asdict(event), sort_keys=True) + "\n")
+
+
+def write_network_csv(path: Path, events: list[NetworkEvent]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=(
+                "round",
+                "phase",
+                "src",
+                "dst",
+                "kind",
+                "direction",
+                "bytes",
+                "metadata",
+            ),
+        )
+        writer.writeheader()
+        for event in events:
+            row = asdict(event)
+            row["metadata"] = json.dumps(row["metadata"], sort_keys=True)
+            writer.writerow(row)
+
+
+def write_summary(
     path: Path,
     *,
     config: NetworkConfig,
-    ports: list[int],
+    nodes: list[tuple[str, int]],
+    helper: dict[str, Any],
     recorder: NetworkRecorder,
-    reconstruction_check: dict[str, Any],
+    checks: dict[str, Any],
     server_results: list[dict[str, Any]],
-    offline_key_bytes: int,
-    duplicates_match: bool,
 ) -> None:
-    totals = recorder.totals_by_phase()
-    max_shuffle = max(result["seconds"] for result in server_results)
     lines = [
-        "# Gyges Localhost Network Flow",
+        "# Gyges run",
         "",
-        "## Servers",
+        f"Batch: {config.clients} messages x {config.message_bytes} bytes",
+        f"Helper: {helper['mode']} H at {helper['node']}",
+        "Relays: "
+        + ", ".join(f"P{i}={host}:{port}" for i, (host, port) in enumerate(nodes)),
         "",
+        "The helper generated base BPC keys and delivered one RSS view to each relay. "
+        "The relays committed independent rotation contributions, evaluated Pi_4PS locally, "
+        "and returned replicated output terms for reconstruction.",
+        "",
+        f"Reconstruction from computed terms: {checks['valid']}",
+        f"Duplicate terms agree: {checks['duplicate_terms_match']}",
+        f"Input/output multiset agrees: {checks['multiset_equal']}",
+        f"Slowest relay: {max(row['seconds'] for row in server_results):.6f}s",
+        "Online relay-to-relay shuffle bytes: 0",
+        "",
+        "Communication by phase:",
     ]
-    for party, port in enumerate(ports):
-        lines.append(f"- `P{party}` listens on `127.0.0.1:{port}`")
-    lines.extend(
-        [
-            "",
-            "## Protocol",
-            "",
-            "1. Driver sends config and rotated BPC matrix-DPF keys to four TCP relay servers.",
-            "2. Clients send RSS message components over TCP to the relay servers.",
-            "3. Each relay server computes its local `Pi_4PS` terms from received shares.",
-            "4. Relay servers return output terms for reconstruction.",
-            "",
-            "## Checks",
-            "",
-            f"- Actual offline BPC key bytes: `{offline_key_bytes}`",
-            f"- Max relay shuffle time: `{max_shuffle:.6f}s`",
-            f"- Duplicate replicated terms match: `{duplicates_match}`",
-            f"- Input/output multiset equal: `{reconstruction_check['multiset_equal']}`",
-            f"- Output order changed: `{reconstruction_check['order_changed']}`",
-            f"- Moved messages: `{reconstruction_check['moved_messages']}`",
-            f"- Online server-server shuffle bytes: `0`",
-            "",
-            "## Communication",
-            "",
-        ]
-    )
-    for phase, bytes_count in sorted(totals.items()):
-        lines.append(f"- `{phase}`: `{bytes_count}` TCP JSONL bytes")
+    for phase, byte_count in sorted(recorder.totals_by_phase().items()):
+        lines.append(f"- {phase}: {byte_count} bytes")
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -537,126 +420,254 @@ def write_network_summary(
 async def drive_nodes_async(
     config: NetworkConfig,
     nodes: list[tuple[str, int]],
+    helper_client: HelperClientConfig,
     *,
     transport_name: str,
     start_time: float,
-    shutdown_on_finish: bool = False,
+    shutdown_relays: bool = False,
+    shutdown_helper: bool = False,
 ) -> dict[str, Any]:
-    start = time.perf_counter()
     config.output_dir.mkdir(parents=True, exist_ok=True)
-    chunks = chunks_for_bytes(config.message_bytes)
-    message_chunks, messages = load_message_batch(config)
-    message_components = [
-        share_message_chunks(client, message_chunks[client], config.seed)
-        for client in range(config.clients)
-    ]
-    base, rotation, row_for_column, column_for_row = make_base_rotation(
-        config.clients, config.seed
-    )
-    params = matrix_params(config.clients, config.alpha)
-    bpc_keys = build_bpc_key_shares(config, base, params)
-    offline_key_bytes = serialized_dpf_key_bytes(config, params)
-
+    private_mapping = config.output_dir / "shuffle_mapping.jsonl"
+    if private_mapping.exists():
+        private_mapping.unlink()
     recorder = NetworkRecorder()
+    session_id = secrets.token_hex(16)
+    relay_ssl_context = None
+    if config.relay_ca is not None:
+        relay_ssl_context = ssl.create_default_context(
+            ssl.Purpose.SERVER_AUTH, cafile=str(config.relay_ca)
+        )
+        relay_ssl_context.minimum_version = ssl.TLSVersion.TLSv1_3
 
+    async def relay_request(**kwargs: Any) -> dict[str, Any]:
+        return await send_request(**kwargs, ssl_context=relay_ssl_context)
+
+    commits = await _parallel(
+        [
+            relay_request(
+                host=host,
+                port=port,
+                value={"command": "ROTATION_COMMIT", "session_id": session_id},
+                recorder=recorder,
+                round_id=0,
+                phase="rotation",
+                src="coordinator",
+                dst=f"P{party}",
+                kind="rotation-commit",
+            )
+            for party, (host, port) in enumerate(nodes)
+        ]
+    )
+    reveals = await _parallel(
+        [
+            relay_request(
+                host=host,
+                port=port,
+                value={"command": "ROTATION_REVEAL", "session_id": session_id},
+                recorder=recorder,
+                round_id=0,
+                phase="rotation",
+                src="coordinator",
+                dst=f"P{party}",
+                kind="rotation-reveal",
+            )
+            for party, (host, port) in enumerate(nodes)
+        ]
+    )
+    contributions = [bytes.fromhex(row["contribution_hex"]) for row in reveals]
+    for party, contribution in enumerate(contributions):
+        expected = rotation_commit(session_id, party, contribution)
+        if commits[party]["commitment"] != expected:
+            raise RuntimeError(f"P{party} changed its rotation contribution")
+    rotation = derive_rotation(config.clients, session_id, contributions)
+    params = matrix_params(config.clients, config.alpha)
+
+    chunks = chunks_for_bytes(config.message_bytes)
     config_payload = {
         "clients": config.clients,
         "message_bytes": config.message_bytes,
         "chunks": chunks,
         "alpha": config.alpha,
-        "seed": config.seed,
     }
+    await _parallel(
+        [
+            relay_request(
+                host=host,
+                port=port,
+                value={
+                    "command": "CONFIG",
+                    "session_id": session_id,
+                    "config": config_payload,
+                    "rotation": rotation,
+                    "matrix_params": params,
+                },
+                recorder=recorder,
+                round_id=0,
+                phase="setup",
+                src="coordinator",
+                dst=f"P{party}",
+                kind="relay-config",
+            )
+            for party, (host, port) in enumerate(nodes)
+        ]
+    )
 
-    for party, (host, port) in enumerate(nodes):
-        await send_request(
-            host=host,
-            port=port,
-            request={
-                "command": "CONFIG",
-                "config": config_payload,
-                "rotation": rotation,
-                "matrix_params": params,
-            },
-            recorder=recorder,
-            round_id=0,
-            phase="setup",
-            src="driver",
-            dst=f"P{party}",
-            kind="config",
-        )
-
-    for party, (host, port) in enumerate(nodes):
-        await send_request(
-            host=host,
-            port=port,
-            request={"command": "BPC_KEYS", **bpc_keys[party]},
-            recorder=recorder,
+    helper_result, helper_sent, helper_received = await prepare_bpc(
+        helper_client,
+        session_id=session_id,
+        clients=config.clients,
+        alpha=config.alpha,
+        relay_nodes=nodes,
+    )
+    recorder.record(
+        round_id=1,
+        phase="offline-bpc",
+        src="coordinator",
+        dst="H",
+        kind="prepare-bpc",
+        bytes_count=helper_sent,
+        direction="send",
+        metadata={"mode": helper_client.mode},
+    )
+    recorder.record(
+        round_id=1,
+        phase="offline-bpc",
+        src="H",
+        dst="coordinator",
+        kind="prepare-bpc-ack",
+        bytes_count=helper_received,
+        direction="recv",
+        metadata={"base_commitment": helper_result["base_commitment"]},
+    )
+    for delivery in helper_result["deliveries"]:
+        party = delivery["party"]
+        recorder.record(
             round_id=1,
             phase="offline-bpc",
             src="H",
             dst=f"P{party}",
             kind="bpc-dpf-key-share",
+            bytes_count=delivery["sent_bytes"],
+            direction="send",
+        )
+        recorder.record(
+            round_id=1,
+            phase="offline-bpc",
+            src=f"P{party}",
+            dst="H",
+            kind="bpc-dpf-key-share-ack",
+            bytes_count=delivery["ack_bytes"],
+            direction="recv",
         )
 
+    message_chunks, messages = load_message_batch(config)
+    shared = [
+        share_message_chunks(client, message_chunks[client], config.seed)
+        for client in range(config.clients)
+    ]
+    uploads = []
     for party, (host, port) in enumerate(nodes):
-        components: dict[str, list[list[int]]] = {}
-        for component in range(4):
-            if component == party:
-                continue
-            components[str(component)] = [
-                message_components[client][component]
-                for client in range(config.clients)
+        components = {
+            str(component): [
+                shared[client][component] for client in range(config.clients)
             ]
-        await send_request(
-            host=host,
-            port=port,
-            request={"command": "MESSAGE_SHARES", "components": components},
-            recorder=recorder,
-            round_id=2,
-            phase="client-share",
-            src="clients",
-            dst=f"P{party}",
-            kind="pi-msg-rss-components",
-        )
-
-    server_results = []
-    for party, (host, port) in enumerate(nodes):
-        response = await send_request(
-            host=host,
-            port=port,
-            request={"command": "RUN_SHUFFLE"},
-            recorder=recorder,
-            round_id=3,
-            phase="relay-compute",
-            src="driver",
-            dst=f"P{party}",
-            kind="run-pi4ps",
-        )
-        server_results.append(response)
-
-    if shutdown_on_finish:
-        for party, (host, port) in enumerate(nodes):
-            await send_request(
+            for component in range(4)
+            if component != party
+        }
+        uploads.append(
+            relay_request(
                 host=host,
                 port=port,
-                request={"command": "SHUTDOWN"},
+                value={
+                    "command": "MESSAGE_SHARES",
+                    "session_id": session_id,
+                    "components": components,
+                },
                 recorder=recorder,
-                round_id=9,
-                phase="shutdown",
-                src="driver",
+                round_id=2,
+                phase="client-share",
+                src="clients",
                 dst=f"P{party}",
-                kind="shutdown",
+                kind="pi-msg-rss-components",
             )
+        )
+    await _parallel(uploads)
+
+    server_results = await _parallel(
+        [
+            relay_request(
+                host=host,
+                port=port,
+                value={"command": "RUN_SHUFFLE", "session_id": session_id},
+                recorder=recorder,
+                round_id=3,
+                phase="relay-compute",
+                src="coordinator",
+                dst=f"P{party}",
+                kind="run-pi4ps",
+            )
+            for party, (host, port) in enumerate(nodes)
+        ]
+    )
 
     selected_terms, duplicates_match = select_global_terms(server_results)
-    output_messages = reconstruct_from_terms(config=config, terms=selected_terms)
-    expected_output = [messages[column_for_row[row]] for row in range(config.clients)]
-    output_matches_expected = output_messages == expected_output
+    output_messages = reconstruct_from_terms(config, selected_terms)
+    input_hashes = sorted(hashlib.sha256(value).digest() for value in messages)
+    output_hashes = sorted(hashlib.sha256(value).digest() for value in output_messages)
+    multiset_equal = input_hashes == output_hashes
+    changed_positions = sum(
+        left != right for left, right in zip(messages, output_messages)
+    )
+    checks = {
+        "reconstruction_source": "computed-output-terms",
+        "valid": duplicates_match and multiset_equal,
+        "duplicate_terms_match": duplicates_match,
+        "multiset_equal": multiset_equal,
+        "order_changed": changed_positions > 0,
+        "changed_positions": changed_positions,
+        "input_order_sha256": digest_bytes(messages),
+        "output_order_sha256": digest_bytes(output_messages),
+        "mapping_exported": False,
+    }
 
+    rotation_commitment = hashlib.sha256(
+        (session_id + "".join(row["commitment"] for row in commits)).encode("ascii")
+    ).hexdigest()
+    helper_summary = {
+        "node": f"{helper_client.host}:{helper_client.port}",
+        "mode": helper_result["mode"],
+        "provider": helper_result["provider"],
+        "base_commitment": helper_result["base_commitment"],
+        "attestation": helper_result["attestation"],
+    }
+    write_json(
+        config.output_dir / "scenario.json",
+        {
+            "name": config.name,
+            "transport": transport_name,
+            "session_id": session_id,
+            "clients": config.clients,
+            "message_bytes": config.message_bytes,
+            "alpha": config.alpha,
+            "helper": helper_summary,
+            "relay_rotation_commitment": rotation_commitment,
+            "bpc_unique_key_bytes": helper_result["bpc_unique_key_bytes"],
+            "offline_bpc_framed_tcp_bytes": recorder.totals_by_phase().get(
+                "offline-bpc", 0
+            ),
+            "message_batch_sha256": digest_bytes(messages),
+            "reconstruction_source": "computed-output-terms",
+        },
+    )
     write_json(
         config.output_dir / "network-servers.json",
         {
-            "nodes": [{"party": i, "host": host, "port": port} for i, (host, port) in enumerate(nodes)],
+            "nodes": [
+                {"party": party, "host": host, "port": port}
+                for party, (host, port) in enumerate(nodes)
+            ],
+            "rotation_commitments": [row["commitment"] for row in commits],
             "server_results": [
                 {
                     "party": row["party"],
@@ -668,161 +679,149 @@ async def drive_nodes_async(
             ],
         },
     )
-    write_json(
-        config.output_dir / "scenario.json",
-        {
-            "name": config.name,
-            "transport": transport_name,
-            "clients": config.clients,
-            "message_bytes": config.message_bytes,
-            "alpha": config.alpha,
-            "seed": config.seed,
-            "bpc_provider": "matrix-dpf-sparse-v1",
-            "offline_comm_actual_bytes": offline_key_bytes,
-            "message_batch_sha256": digest_bytes(messages),
-            "permutation_sha256": digest_ints(row_for_column),
-            "messages_file": None if config.messages_file is None else str(config.messages_file),
-        },
+    write_network_events(
+        config.output_dir / "network-transcript.jsonl", recorder.events
     )
-    write_network_events(config.output_dir / "network-transcript.jsonl", recorder.events)
     write_network_csv(config.output_dir / "network-communication.csv", recorder.events)
+    wire_bytes = sum(event.bytes for event in recorder.events)
     write_json(
         config.output_dir / "network-communication-summary.json",
         {
             "by_phase": recorder.totals_by_phase(),
             "by_kind": recorder.totals_by_kind(),
             "online_server_shuffle_bytes": 0,
-            "actual_tcp_jsonl_bytes": sum(event.bytes for event in recorder.events),
+            "actual_framed_tcp_bytes": wire_bytes,
         },
     )
-    write_input_messages(config.output_dir / "input_messages.jsonl", config=config, messages=messages)
+    write_input_messages(
+        config.output_dir / "input_messages.jsonl", config=config, messages=messages
+    )
     write_message_shares(
         config.output_dir / "message_shares.jsonl",
         config=config,
         message_chunks=message_chunks,
         messages=messages,
     )
-    write_shuffle_mapping(
-        config.output_dir / "shuffle_mapping.jsonl",
-        config=config,
-        output_messages=output_messages,
-        column_for_row=column_for_row,
+    write_reconstructed_output(
+        config.output_dir / "reconstructed_output.jsonl",
+        output_messages,
+        min(config.clients, config.sample_messages),
     )
-    write_output_from_bytes(
-        config.output_dir / "reconstructed_output.jsonl", output_messages, column_for_row
-    )
-    reconstruction_check = write_reconstruction_check(
-        config.output_dir / "reconstruction-check.json",
-        config=config,
-        messages=messages,
-        output_messages=output_messages,
-        row_for_column=row_for_column,
-        column_for_row=column_for_row,
-        core_results=[
-            {
-                "shuffle_valid": output_matches_expected,
-                "party_projection_valid": duplicates_match,
-            }
-        ],
-    )
-    reconstruction_check["network_reconstruction_matches_expected"] = output_matches_expected
-    reconstruction_check["duplicate_terms_match"] = duplicates_match
-    write_json(config.output_dir / "reconstruction-check.json", reconstruction_check)
-    write_network_summary(
+    write_json(config.output_dir / "reconstruction-check.json", checks)
+    write_summary(
         config.output_dir / "summary.md",
         config=config,
-        ports=[port for _, port in nodes],
+        nodes=nodes,
+        helper=helper_summary,
         recorder=recorder,
-        reconstruction_check=reconstruction_check,
+        checks=checks,
         server_results=server_results,
-        offline_key_bytes=offline_key_bytes,
-        duplicates_match=duplicates_match,
     )
+
+    if shutdown_relays:
+        await _parallel(
+            [
+                relay_request(
+                    host=host,
+                    port=port,
+                    value={"command": "SHUTDOWN"},
+                    recorder=recorder,
+                    round_id=9,
+                    phase="shutdown",
+                    src="coordinator",
+                    dst=f"P{party}",
+                    kind="shutdown",
+                )
+                for party, (host, port) in enumerate(nodes)
+            ]
+        )
+    if shutdown_helper:
+        await request(helper_client.host, helper_client.port, {"command": "SHUTDOWN"})
 
     return {
         "output_dir": str(config.output_dir),
         "transport": transport_name,
-        "server_ports": [port for _, port in nodes],
+        "helper_mode": helper_result["mode"],
         "server_nodes": [f"{host}:{port}" for host, port in nodes],
         "clients": config.clients,
         "message_bytes": config.message_bytes,
-        "actual_tcp_jsonl_bytes": sum(event.bytes for event in recorder.events),
+        "actual_framed_tcp_bytes": wire_bytes,
         "online_server_shuffle_bytes": 0,
-        "offline_comm_actual_bytes": offline_key_bytes,
-        "input_output_multiset_equal": reconstruction_check["multiset_equal"],
-        "order_changed": reconstruction_check["order_changed"],
-        "moved_messages": reconstruction_check["moved_messages"],
+        "bpc_unique_key_bytes": helper_result["bpc_unique_key_bytes"],
+        "offline_bpc_framed_tcp_bytes": recorder.totals_by_phase().get(
+            "offline-bpc", 0
+        ),
+        "input_output_multiset_equal": multiset_equal,
+        "order_changed": changed_positions > 0,
+        "changed_positions": changed_positions,
         "duplicate_terms_match": duplicates_match,
-        "network_reconstruction_matches_expected": output_matches_expected,
+        "reconstruction_source": "computed-output-terms",
+        "network_reconstruction_valid": checks["valid"],
         "elapsed_seconds": time.perf_counter() - start_time,
     }
 
 
-async def run_network_async(config: NetworkConfig) -> dict[str, Any]:
-    start = time.perf_counter()
-    relay_states = [RelayServer(party) for party in range(4)]
-    servers = [
-        await asyncio.start_server(state.handle, host=config.host, port=0)
-        for state in relay_states
-    ]
-    try:
-        nodes = [
-            (config.host, server.sockets[0].getsockname()[1])
-            for server in servers
-            if server.sockets
-        ]
-        return await drive_nodes_async(
-            config,
-            nodes,
-            transport_name="localhost-tcp-jsonl-inprocess-listeners",
-            start_time=start,
-        )
-    finally:
-        for server in servers:
-            server.close()
-            await server.wait_closed()
-
-
-def run_network(config: NetworkConfig) -> dict[str, Any]:
-    return asyncio.run(run_network_async(config))
-
-
 def parse_nodes(nodes_text: str) -> list[tuple[str, int]]:
-    nodes: list[tuple[str, int]] = []
-    for raw in nodes_text.split(","):
-        item = raw.strip()
-        if not item:
-            continue
-        host, port_text = item.rsplit(":", 1)
-        nodes.append((host, int(port_text)))
+    nodes = [
+        parse_endpoint(value.strip())
+        for value in nodes_text.split(",")
+        if value.strip()
+    ]
     if len(nodes) != 4:
         raise SystemExit("--nodes must contain exactly four host:port entries")
     return nodes
 
 
 async def run_distributed_async(
-    config: NetworkConfig, nodes: list[tuple[str, int]]
+    config: NetworkConfig,
+    nodes: list[tuple[str, int]],
+    helper_client: HelperClientConfig,
 ) -> dict[str, Any]:
     return await drive_nodes_async(
         config,
         nodes,
-        transport_name="tcp-jsonl-external-relays",
+        helper_client,
+        transport_name="tcp-framed-external-nodes",
         start_time=time.perf_counter(),
     )
 
 
-def run_distributed(config: NetworkConfig, nodes: list[tuple[str, int]]) -> dict[str, Any]:
-    return asyncio.run(run_distributed_async(config, nodes))
+def run_distributed(
+    config: NetworkConfig,
+    nodes: list[tuple[str, int]],
+    helper_client: HelperClientConfig,
+) -> dict[str, Any]:
+    return asyncio.run(run_distributed_async(config, nodes, helper_client))
 
 
 async def serve_relay_async(
-    *, party: int, host: str, port: int, ready_file: Path | None = None
+    *,
+    party: int,
+    host: str,
+    port: int,
+    ready_file: Path | None = None,
+    tls_certificate: Path | None = None,
+    tls_private_key: Path | None = None,
 ) -> None:
     relay = RelayServer(party)
     relay.shutdown_event = asyncio.Event()
-    server = await asyncio.start_server(relay.handle, host=host, port=port)
+    ssl_context = None
+    if tls_certificate is not None or tls_private_key is not None:
+        if tls_certificate is None or tls_private_key is None:
+            raise SystemExit("relay TLS requires both --tls-cert and --tls-key")
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_context.minimum_version = ssl.TLSVersion.TLSv1_3
+        ssl_context.load_cert_chain(tls_certificate, tls_private_key)
+    server = await asyncio.start_server(
+        relay.handle, host=host, port=port, ssl=ssl_context
+    )
     actual_host, actual_port = server.sockets[0].getsockname()[:2]
-    ready = {"party": party, "host": actual_host, "port": actual_port}
+    ready = {
+        "party": party,
+        "host": actual_host,
+        "port": actual_port,
+        "tls": ssl_context is not None,
+    }
     if ready_file is not None:
         ready_file.parent.mkdir(parents=True, exist_ok=True)
         write_json(ready_file, ready)
@@ -833,95 +832,148 @@ async def serve_relay_async(
     await server.wait_closed()
 
 
-def serve_relay(*, party: int, host: str, port: int, ready_file: Path | None = None) -> None:
-    asyncio.run(serve_relay_async(party=party, host=host, port=port, ready_file=ready_file))
+def serve_relay(
+    *,
+    party: int,
+    host: str,
+    port: int,
+    ready_file: Path | None = None,
+    tls_certificate: Path | None = None,
+    tls_private_key: Path | None = None,
+) -> None:
+    asyncio.run(
+        serve_relay_async(
+            party=party,
+            host=host,
+            port=port,
+            ready_file=ready_file,
+            tls_certificate=tls_certificate,
+            tls_private_key=tls_private_key,
+        )
+    )
 
 
-async def wait_for_ready_files(files: list[Path], timeout: float = 10.0) -> list[tuple[str, int]]:
+async def wait_for_ready_files(
+    files: list[Path], timeout: float = 15.0
+) -> list[dict[str, Any]]:
     deadline = time.perf_counter() + timeout
     while time.perf_counter() < deadline:
         if all(path.exists() for path in files):
-            nodes = []
-            for path in files:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                nodes.append((data["host"], int(data["port"])))
-            return nodes
+            return [json.loads(path.read_text(encoding="utf-8")) for path in files]
         await asyncio.sleep(0.05)
     missing = [str(path) for path in files if not path.exists()]
-    raise TimeoutError(f"relay nodes did not become ready: {missing}")
+    raise TimeoutError(f"nodes did not become ready: {missing}")
+
+
+async def _stop_processes(processes: list[asyncio.subprocess.Process]) -> None:
+    for process in processes:
+        if process.returncode is None:
+            process.terminate()
+    for process in processes:
+        if process.returncode is None:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
 
 
 async def run_local_cluster_async(config: NetworkConfig) -> dict[str, Any]:
     start = time.perf_counter()
-    ready_dir = config.output_dir / "relay-ready"
+    ready_dir = config.output_dir / "run"
     ready_dir.mkdir(parents=True, exist_ok=True)
-    ready_files = [ready_dir / f"p{party}.json" for party in range(4)]
-    for path in ready_files:
+    relay_files = [ready_dir / f"relay-{party}.json" for party in range(4)]
+    helper_file = ready_dir / "helper.json"
+    for path in relay_files + [helper_file]:
         if path.exists():
             path.unlink()
+
     env = os.environ.copy()
-    src_path = str(ROOT / "src")
+    source = str(ROOT / "src")
     env["PYTHONPATH"] = (
-        src_path if not env.get("PYTHONPATH") else src_path + os.pathsep + env["PYTHONPATH"]
+        source if not env.get("PYTHONPATH") else source + os.pathsep + env["PYTHONPATH"]
     )
-    procs: list[asyncio.subprocess.Process] = []
+    processes: list[asyncio.subprocess.Process] = []
     try:
-        for party, ready_file in enumerate(ready_files):
-            proc = await asyncio.create_subprocess_exec(
+        for party, ready_file in enumerate(relay_files):
+            processes.append(
+                await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-m",
+                    "gyges.cli",
+                    "relay",
+                    "--party",
+                    str(party),
+                    "--host",
+                    config.host,
+                    "--port",
+                    "0",
+                    "--ready-file",
+                    str(ready_file),
+                    cwd=ROOT,
+                    env=env,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            )
+        processes.append(
+            await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
                 "gyges.cli",
-                "relay",
-                "--party",
-                str(party),
+                "helper",
                 "--host",
                 config.host,
                 "--port",
                 "0",
+                "--mode",
+                "native",
                 "--ready-file",
-                str(ready_file),
+                str(helper_file),
                 cwd=ROOT,
                 env=env,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
-            procs.append(proc)
-        nodes = await wait_for_ready_files(ready_files)
+        )
+        ready = await wait_for_ready_files(relay_files + [helper_file])
+        nodes = [(row["host"], int(row["port"])) for row in ready[:4]]
+        helper_client = HelperClientConfig(
+            host=ready[4]["host"], port=int(ready[4]["port"]), mode="native"
+        )
         result = await drive_nodes_async(
             config,
             nodes,
-            transport_name="localhost-tcp-jsonl-subprocess-relays",
+            helper_client,
+            transport_name="tcp-framed-subprocess-nodes",
             start_time=start,
-            shutdown_on_finish=True,
+            shutdown_relays=True,
+            shutdown_helper=True,
         )
-        for proc in procs:
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                proc.terminate()
+        await asyncio.gather(*(process.wait() for process in processes))
         return result
     finally:
-        for proc in procs:
-            if proc.returncode is None:
-                proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    proc.kill()
+        await _stop_processes(processes)
 
 
 def run_local_cluster(config: NetworkConfig) -> dict[str, Any]:
     return asyncio.run(run_local_cluster_async(config))
 
 
+def run_network(config: NetworkConfig) -> dict[str, Any]:
+    return run_local_cluster(config)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run Gyges over four localhost TCP relays")
+    parser = argparse.ArgumentParser(description="Run a local Gyges deployment")
     parser.add_argument("--name", default="quick-network")
     parser.add_argument("--clients", type=int, default=128)
     parser.add_argument("--message-bytes", type=int, default=32)
     parser.add_argument("--alpha", type=int, default=0)
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4759474553)
+    parser.add_argument(
+        "--seed", type=lambda value: int(value, 0), default=0x4759474553
+    )
     parser.add_argument("--trace-row", type=int, default=7)
     parser.add_argument("--reports", type=int, default=5)
     parser.add_argument("--threshold", type=int, default=3)
@@ -935,29 +987,61 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def build_distributed_arg_parser() -> argparse.ArgumentParser:
     parser = build_arg_parser()
-    parser.description = "Run Gyges against four externally managed relay nodes"
+    parser.description = "Run Gyges against deployed helper and relay nodes"
     parser.add_argument(
-        "--nodes",
-        required=True,
-        help="comma-separated relay addresses, for example 127.0.0.1:9000,127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003",
+        "--nodes", required=True, help="four comma-separated relay host:port values"
+    )
+    parser.add_argument("--helper", required=True, help="BPC helper host:port")
+    parser.add_argument("--helper-mode", choices=("native", "tdx"), default="native")
+    parser.add_argument(
+        "--relay-ca", type=Path, help="CA used to authenticate relay TLS certificates"
+    )
+    parser.add_argument(
+        "--tdx-verifier", help="command that verifies quote JSON from stdin"
+    )
+    parser.add_argument(
+        "--tdx-claim",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="required verifier claim; may be repeated",
     )
     return parser
 
 
+def helper_client_from_args(args: argparse.Namespace) -> HelperClientConfig:
+    host, port = parse_endpoint(args.helper)
+    expected_claims: dict[str, str] = {}
+    for item in args.tdx_claim:
+        if "=" not in item:
+            raise SystemExit("--tdx-claim must use NAME=VALUE")
+        name, value = item.split("=", 1)
+        expected_claims[name] = value
+    if args.helper_mode == "tdx" and not args.tdx_verifier:
+        raise SystemExit("--helper-mode tdx requires --tdx-verifier")
+    return HelperClientConfig(
+        host=host,
+        port=port,
+        mode=args.helper_mode,
+        verifier_command=args.tdx_verifier,
+        expected_claims=expected_claims,
+    )
+
+
 def build_relay_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run one Gyges relay TCP node")
+    parser = argparse.ArgumentParser(description="Run one Gyges relay party")
     parser.add_argument("--party", type=int, required=True, choices=range(4))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--ready-file", type=Path)
+    parser.add_argument("--tls-cert", type=Path)
+    parser.add_argument("--tls-key", type=Path)
     return parser
 
 
 def config_from_args(args: argparse.Namespace) -> NetworkConfig:
-    if args.clients <= 0:
-        raise SystemExit("--clients must be positive")
-    if args.message_bytes <= 0:
-        raise SystemExit("--message-bytes must be positive")
+    if args.clients <= 0 or args.message_bytes <= 0:
+        raise SystemExit("--clients and --message-bytes must be positive")
     alpha = args.alpha or math.ceil(math.sqrt(args.clients))
     output_dir = args.output_dir or (ROOT / "artifacts" / "network" / args.name)
     return NetworkConfig(
@@ -975,14 +1059,15 @@ def config_from_args(args: argparse.Namespace) -> NetworkConfig:
         host=args.host,
         sample_messages=max(0, args.sample_messages),
         messages_file=args.messages_file,
+        relay_ca=getattr(args, "relay_ca", None),
     )
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-    result = run_network(config_from_args(args))
-    print(json.dumps(result, indent=2, sort_keys=True))
+    args = build_arg_parser().parse_args(argv)
+    print(
+        json.dumps(run_local_cluster(config_from_args(args)), indent=2, sort_keys=True)
+    )
 
 
 if __name__ == "__main__":

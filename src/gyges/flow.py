@@ -11,10 +11,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from gyges.bpc import column_key_tuple, eval_key_rows, make_base_rotation, matrix_params
+from gyges.primitives import MASK64, mix_seed
+
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "build" / "gyges_core"
-MASK64 = (1 << 64) - 1
 
 
 def ensure_core() -> None:
@@ -23,57 +25,8 @@ def ensure_core() -> None:
     subprocess.run(["make"], cwd=ROOT, check=True)
 
 
-class SplitMix64:
-    def __init__(self, seed: int) -> None:
-        self.state = seed & MASK64
-
-    def next(self) -> int:
-        self.state = (self.state + 0x9E3779B97F4A7C15) & MASK64
-        z = self.state
-        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
-        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK64
-        return (z ^ (z >> 31)) & MASK64
-
-    def uniform_u32(self, bound: int) -> int:
-        if bound <= 0:
-            raise ValueError("uniform bound must be positive")
-        limit = MASK64 - (MASK64 % bound)
-        x = self.next()
-        while x >= limit:
-            x = self.next()
-        return x % bound
-
-
-def mix_seed(seed: int, a: int, b: int = 0, c: int = 0) -> int:
-    mixed = (
-        seed
-        ^ ((a * 0x9E3779B97F4A7C15) & MASK64)
-        ^ ((b * 0xBF58476D1CE4E5B9) & MASK64)
-        ^ ((c * 0x94D049BB133111EB) & MASK64)
-    )
-    return SplitMix64(mixed).next()
-
-
 def chunks_for_bytes(message_bytes: int) -> int:
     return max(1, (message_bytes + 7) // 8)
-
-
-def ceil_div(value: int, divisor: int) -> int:
-    return (value + divisor - 1) // divisor
-
-
-def sorted_unique(values: list[int]) -> list[int]:
-    return sorted(set(values))
-
-
-def sorted_toggle(values: list[int], value: int) -> list[int]:
-    out = list(values)
-    try:
-        out.remove(value)
-    except ValueError:
-        out.append(value)
-    out.sort()
-    return out
 
 
 def generate_message_chunks(client_id: int, chunks: int, seed: int) -> list[int]:
@@ -102,7 +55,9 @@ def decode_message_text(message: bytes) -> str | None:
         text = stripped.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    if any((ord(char) < 32 and char not in "\t\r\n") or ord(char) == 127 for char in text):
+    if any(
+        (ord(char) < 32 and char not in "\t\r\n") or ord(char) == 127 for char in text
+    ):
         return None
     return text
 
@@ -112,7 +67,9 @@ def generate_message(client_id: int, message_bytes: int, seed: int) -> bytes:
     return chunks_to_bytes(chunks, message_bytes)
 
 
-def share_message_chunks(client_id: int, chunks: list[int], seed: int) -> list[list[int]]:
+def share_message_chunks(
+    client_id: int, chunks: list[int], seed: int
+) -> list[list[int]]:
     share_seed = seed ^ 0x5155
     components = [[] for _ in range(4)]
     for chunk_index, value in enumerate(chunks):
@@ -134,109 +91,6 @@ def reconstruct_shared_chunks(components: list[list[int]]) -> list[int]:
             value ^= components[component][chunk_index]
         out.append(value & MASK64)
     return out
-
-
-def make_rotated_permutation(n: int, seed: int) -> tuple[list[int], list[int]]:
-    _, _, row_for_column, column_for_row = make_base_rotation(n, seed)
-    return row_for_column, column_for_row
-
-
-def make_base_rotation(n: int, seed: int) -> tuple[list[int], list[int], list[int], list[int]]:
-    base = list(range(n))
-    helper_rng = SplitMix64(mix_seed(seed, 0xB9C0, 1))
-    for i in range(n, 1, -1):
-        j = helper_rng.uniform_u32(i)
-        base[i - 1], base[j] = base[j], base[i - 1]
-
-    rotation = list(range(n))
-    relay_rng = SplitMix64(mix_seed(seed, 0xB9C0, 2))
-    for i in range(n, 1, -1):
-        j = relay_rng.uniform_u32(i)
-        rotation[i - 1], rotation[j] = rotation[j], rotation[i - 1]
-
-    row_for_column = [0] * n
-    column_for_row = [0] * n
-    for col in range(n):
-        row = rotation[base[col]]
-        row_for_column[col] = row
-        column_for_row[row] = col
-    return base, rotation, row_for_column, column_for_row
-
-
-def matrix_params(n: int, alpha: int) -> dict[str, int]:
-    matrix_rows = math.ceil(math.sqrt(n))
-    matrix_cols = ceil_div(n, matrix_rows)
-    row_weight = min(matrix_rows, max(1, math.ceil(math.sqrt(alpha))))
-    col_weight = min(matrix_cols, max(1, ceil_div(alpha, row_weight)))
-    return {
-        "matrix_rows": matrix_rows,
-        "matrix_cols": matrix_cols,
-        "row_weight": row_weight,
-        "col_weight": col_weight,
-    }
-
-
-def sample_sparse_set(*, bound: int, target: int, seed: int, column: int, domain: int) -> list[int]:
-    target = min(target, bound)
-    if target * 2 >= bound:
-        out = list(range(bound))
-        rng = SplitMix64(mix_seed(seed, column, domain, 0x5A7))
-        for i in range(bound, 1, -1):
-            j = rng.uniform_u32(i)
-            out[i - 1], out[j] = out[j], out[i - 1]
-        return sorted(out[:target])
-
-    out: list[int] = []
-    rng = SplitMix64(mix_seed(seed, column, domain, 0x5A7))
-    while len(out) < target:
-        need = target - len(out)
-        draw = need + need // 8 + 4
-        for _ in range(draw):
-            out.append(rng.uniform_u32(bound))
-        out = sorted_unique(out)
-    return out[:target]
-
-
-def column_key_tuple(
-    *, seed: int, base: list[int], column: int, params: dict[str, int]
-) -> list[dict[str, list[int]]]:
-    point = base[column]
-    target_row = point // params["matrix_cols"]
-    target_col = point % params["matrix_cols"]
-    row_mask = sample_sparse_set(
-        bound=params["matrix_rows"],
-        target=params["row_weight"],
-        seed=seed,
-        column=column,
-        domain=0xD0F00D01,
-    )
-    col_mask = sample_sparse_set(
-        bound=params["matrix_cols"],
-        target=params["col_weight"],
-        seed=seed,
-        column=column,
-        domain=0xD0F00D02,
-    )
-    return [
-        {
-            "row_mask": sorted_toggle(row_mask, target_row),
-            "col_mask": sorted_toggle(col_mask, target_col),
-        },
-        {"row_mask": row_mask, "col_mask": col_mask},
-        {"row_mask": row_mask, "col_mask": sorted_toggle(col_mask, target_col)},
-        {"row_mask": sorted_toggle(row_mask, target_row), "col_mask": col_mask},
-    ]
-
-
-def eval_key_rows(key: dict[str, list[int]], *, rotation: list[int], matrix_cols: int) -> list[int]:
-    rows: list[int] = []
-    for matrix_row in key["row_mask"]:
-        base = matrix_row * matrix_cols
-        for matrix_col in key["col_mask"]:
-            base_index = base + matrix_col
-            if base_index < len(rotation):
-                rows.append(rotation[base_index])
-    return sorted_unique(rows)
 
 
 def digest_bytes(parts: list[bytes]) -> str:
@@ -352,7 +206,9 @@ def run_core_for_party(config: FlowConfig, party: int) -> dict[str, Any]:
         cmd.append("--verify-protocol-trace")
     if not config.policy_accept:
         cmd.append("--policy-reject")
-    completed = subprocess.run(cmd, cwd=ROOT, check=True, text=True, capture_output=True)
+    completed = subprocess.run(
+        cmd, cwd=ROOT, check=True, text=True, capture_output=True
+    )
     return json.loads(completed.stdout)
 
 
@@ -418,15 +274,13 @@ def record_helper_preprocessing(
             dst=f"P{party}",
             kind="bpc-dpf-key-share",
             bytes_count=base + (1 if party < remainder else 0),
-            metadata={
-                "alpha": config.alpha,
-                "provider": provider,
-                "party": party,
-            },
+            metadata={"alpha": config.alpha, "provider": provider, "party": party,},
         )
 
 
-def record_server_execution(config: FlowConfig, transport: LocalMailboxTransport) -> None:
+def record_server_execution(
+    config: FlowConfig, transport: LocalMailboxTransport
+) -> None:
     for party in range(4):
         known = [share for share in range(4) if share != party]
         transport.send(
@@ -460,7 +314,10 @@ def record_delivery_and_trace(
         kind="published-batch",
         bytes_count=delivery_bytes,
         count=config.clients,
-        metadata={"messages": config.clients, "not_server_to_server_shuffle_comm": True},
+        metadata={
+            "messages": config.clients,
+            "not_server_to_server_shuffle_comm": True,
+        },
     )
     for report in range(config.reports):
         transport.send(
@@ -488,7 +345,9 @@ def record_delivery_and_trace(
 
 
 def write_json(path: Path, value: Any) -> None:
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def write_transcript(path: Path, events: list[TransportEvent]) -> None:
@@ -519,7 +378,9 @@ def write_communication_csv(path: Path, events: list[TransportEvent]) -> None:
             writer.writerow(row)
 
 
-def write_input_messages(path: Path, *, config: FlowConfig, messages: list[bytes]) -> None:
+def write_input_messages(
+    path: Path, *, config: FlowConfig, messages: list[bytes]
+) -> None:
     count = min(config.clients, config.sample_messages)
     with path.open("w", encoding="utf-8") as f:
         for client_id in range(count):
@@ -545,7 +406,9 @@ def write_message_shares(
     count = min(config.clients, config.sample_messages)
     with path.open("w", encoding="utf-8") as f:
         for client_id in range(count):
-            components = share_message_chunks(client_id, message_chunks[client_id], config.seed)
+            components = share_message_chunks(
+                client_id, message_chunks[client_id], config.seed
+            )
             component_records = []
             for component_id, component_chunks in enumerate(components):
                 component_bytes = chunks_to_bytes(component_chunks)
@@ -659,11 +522,15 @@ def write_reconstruction_check(
         "multiset_equal": sorted(input_hashes) == sorted(output_hashes),
         "matches_direct_permutation": output_messages == expected_output,
         "reconstruction_source": "computed-output-terms",
-        "order_changed": any(column_for_row[row] != row for row in range(config.clients)),
+        "order_changed": any(
+            column_for_row[row] != row for row in range(config.clients)
+        ),
         "fixed_points": fixed_points,
         "moved_messages": config.clients - fixed_points,
         "shuffle_valid": all(row["shuffle_valid"] for row in core_results),
-        "party_projection_valid": all(row["party_projection_valid"] for row in core_results),
+        "party_projection_valid": all(
+            row["party_projection_valid"] for row in core_results
+        ),
         "sample_rows": sample_rows,
     }
     write_json(path, check)
@@ -813,10 +680,7 @@ def compute_relay_terms(
 
         for column in range(config.clients):
             tuple_keys = column_key_tuple(
-                seed=config.seed,
-                base=base,
-                column=column,
-                params=params,
+                seed=config.seed, base=base, column=column, params=params,
             )
             for bpc_component in known:
                 rows = eval_key_rows(
@@ -880,8 +744,7 @@ def load_message_batch(config: Any) -> tuple[list[list[int]], list[bytes]]:
             for client_id in range(config.clients)
         ]
         messages = [
-            chunks_to_bytes(parts, config.message_bytes)
-            for parts in message_chunks
+            chunks_to_bytes(parts, config.message_bytes) for parts in message_chunks
         ]
         return message_chunks, messages
 
@@ -945,10 +808,7 @@ def run_flow(config: FlowConfig) -> dict[str, Any]:
     )
 
     computed_servers, selected_terms, duplicate_terms_match = compute_relay_terms(
-        config=config,
-        message_chunks=message_chunks,
-        base=base,
-        rotation=rotation,
+        config=config, message_chunks=message_chunks, base=base, rotation=rotation,
     )
     output_messages = reconstruct_from_terms(config=config, terms=selected_terms)
     direct_output = [messages[column_for_row[row]] for row in range(config.clients)]
@@ -1022,7 +882,9 @@ def run_flow(config: FlowConfig) -> dict[str, Any]:
     )
     write_transcript(output_dir / "transcript.jsonl", transport.events)
     write_communication_csv(output_dir / "communication.csv", transport.events)
-    write_input_messages(output_dir / "input_messages.jsonl", config=config, messages=messages)
+    write_input_messages(
+        output_dir / "input_messages.jsonl", config=config, messages=messages
+    )
     write_message_shares(
         output_dir / "message_shares.jsonl",
         config=config,
@@ -1057,9 +919,9 @@ def run_flow(config: FlowConfig) -> dict[str, Any]:
         core_results=core_results,
     )
     reconstruction_check["duplicate_terms_match"] = duplicate_terms_match
-    reconstruction_check["computed_reconstruction_matches_expected"] = (
-        computed_reconstruction_matches_expected
-    )
+    reconstruction_check[
+        "computed_reconstruction_matches_expected"
+    ] = computed_reconstruction_matches_expected
     write_json(output_dir / "reconstruction-check.json", reconstruction_check)
     write_summary(
         output_dir / "summary.md",
@@ -1078,12 +940,16 @@ def run_flow(config: FlowConfig) -> dict[str, Any]:
         "clients": config.clients,
         "message_bytes": config.message_bytes,
         "concurrent_shuffle_seconds": max(r["shuffle_seconds"] for r in core_results),
-        "sequential_party_kernel_seconds": sum(r["shuffle_seconds"] for r in core_results),
+        "sequential_party_kernel_seconds": sum(
+            r["shuffle_seconds"] for r in core_results
+        ),
         "online_server_shuffle_bytes": 0,
         "trace_sender": trace["sender"],
         "shuffle_valid": all(r["shuffle_valid"] for r in core_results),
         "trace_valid": all(r["trace_valid"] for r in core_results),
-        "party_projection_valid": all(r["party_projection_valid"] for r in core_results),
+        "party_projection_valid": all(
+            r["party_projection_valid"] for r in core_results
+        ),
         "order_changed": reconstruction_check["order_changed"],
         "moved_messages": reconstruction_check["moved_messages"],
         "input_output_multiset_equal": reconstruction_check["multiset_equal"],
@@ -1100,7 +966,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--message-bytes", type=int, default=32)
     parser.add_argument("--alpha", type=int, default=0)
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4759474553)
+    parser.add_argument(
+        "--seed", type=lambda value: int(value, 0), default=0x4759474553
+    )
     parser.add_argument("--trace-row", type=int, default=7)
     parser.add_argument("--reports", type=int, default=5)
     parser.add_argument("--threshold", type=int, default=3)
